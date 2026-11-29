@@ -229,9 +229,250 @@ for (const [bytes, name, message] of [
 }
 
 check(safeFilename("../../secret.pdf") === "secret.pdf", "safe filename");
+check(safeFilename("photo.JPEG") === "photo.jpeg", "jpeg filename");
+check(safeFilename("anim.gif") === "anim.gif", "gif filename");
 check(redactedFilename("secret.pdf") === "secret-redacted.pdf", "redacted filename");
 check(redactedFilename("secret-redacted.pdf") === "secret-redacted.pdf", "already redacted filename");
+check(redactedFilename("photo.jpeg") === "photo-redacted.jpeg", "redacted jpeg filename");
+check(redactedFilename("anim.gif") === "anim-redacted.png", "redacted gif filename");
+check(redactedFilename("scan.tiff", "pdf") === "scan-redacted.pdf", "redacted multipage tiff filename");
 check(normalizeColor("#abc") === "#aabbcc", "short color");
+
+python(`
+import pathlib, struct, sys, pymupdf
+out = pathlib.Path(sys.argv[1])
+
+def solid(width, height, color, alpha=False):
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, width, height), int(alpha))
+    pix.set_rect(pix.irect, color)
+    return pix
+
+card = solid(80, 60, (240, 10, 10))
+card.set_rect(pymupdf.IRect(0, 0, 10, 10), (10, 220, 30))
+(out / "card.png").write_bytes(card.tobytes("png"))
+overlay = solid(40, 30, (10, 20, 30, 128), alpha=True)
+(out / "overlay.png").write_bytes(overlay.tobytes("png"))
+badge = solid(80, 60, (240, 10, 10))
+jpeg = badge.tobytes("jpeg", jpg_quality=95)
+(out / "badge.jpg").write_bytes(jpeg)
+turn = solid(60, 40, (200, 0, 0))
+turn.set_rect(pymupdf.IRect(0, 0, 8, 8), (0, 255, 0))
+raw = turn.tobytes("jpeg", jpg_quality=95)
+entry = struct.pack("<HHII", 0x0112, 3, 1, 6)
+tiff_exif = b"II*\\x00" + struct.pack("<I", 8) + struct.pack("<H", 1) + entry + struct.pack("<I", 0)
+payload = b"Exif\\x00\\x00" + tiff_exif
+segment = b"\\xff\\xe1" + struct.pack(">H", len(payload) + 2) + payload
+(out / "turn.jpg").write_bytes(raw[:2] + segment + raw[2:])
+
+def bmp(width, height, color):
+    row = bytes((color[2], color[1], color[0])) * width
+    pad = (4 - (len(row) % 4)) % 4
+    pixels = (row + b"\\x00" * pad) * height
+    offset = 54
+    header = struct.pack("<2sIHHI", b"BM", offset + len(pixels), 0, 0, offset)
+    dib = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, len(pixels), 2835, 2835, 0, 0)
+    return header + dib + pixels
+
+(out / "scan.bmp").write_bytes(bmp(20, 16, (255, 0, 0)))
+(out / "still.gif").write_bytes(
+    b"GIF87a\\x04\\x00\\x04\\x00\\x81\\x00\\x00\\xff\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00,"
+    b"\\x00\\x00\\x00\\x00\\x04\\x00\\x04\\x00\\x00\\x08\\t\\x00\\x01\\x08\\x1cH\\xb0 \\x80\\x80\\x00;"
+)
+(out / "move.gif").write_bytes(
+    b"GIF89a\\x04\\x00\\x04\\x00\\x81\\x00\\x00\\xff\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00!\\xff\\x0b"
+    b"NETSCAPE2.0\\x03\\x01\\x00\\x00\\x00!\\xf9\\x04\\x08\\n\\x00\\x00\\x00,\\x00\\x00\\x00\\x00\\x04\\x00\\x04\\x00\\x00"
+    b"\\x08\\t\\x00\\x01\\x08\\x1cH\\xb0 \\x80\\x80\\x00!\\xf9\\x04\\x08\\n\\x00\\x00\\x00,\\x00\\x00\\x00\\x00\\x04\\x00"
+    b"\\x04\\x00\\x81\\x00\\x00\\xff\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x08\\t\\x00\\x01\\x08\\x1cH\\xb0 \\x80\\x80\\x00;"
+)
+(out / "shot.webp").write_bytes(b"RIFF\\x00\\x00\\x00\\x00WEBP")
+
+def tiff(colors, width, height):
+    count = len(colors)
+    ifd_size = 2 + 10 * 12 + 4
+    ifd_start = 8
+    bits_start = ifd_start + count * ifd_size
+    strip_start = bits_start + count * 6
+    strip_bytes = width * height * 3
+    blob = bytearray(strip_start + count * strip_bytes)
+    blob[0:8] = b"II*\\x00" + struct.pack("<I", ifd_start)
+    strip_off = strip_start
+    pixel_count = width * height
+    for index, color in enumerate(colors):
+        ifd = ifd_start + index * ifd_size
+        bits_off = bits_start + index * 6
+        blob[bits_off:bits_off + 6] = struct.pack("<HHH", 8, 8, 8)
+        blob[strip_off:strip_off + strip_bytes] = bytes(color) * pixel_count
+        next_ifd = ifd_start + (index + 1) * ifd_size if index + 1 < count else 0
+        blob[ifd:ifd + 2] = struct.pack("<H", 10)
+        entries = (
+            (256, 3, 1, width),
+            (257, 3, 1, height),
+            (258, 3, 3, bits_off),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (273, 4, 1, strip_off),
+            (277, 3, 1, 3),
+            (278, 3, 1, height),
+            (279, 4, 1, strip_bytes),
+            (284, 3, 1, 1),
+        )
+        position = ifd + 2
+        for tag, typ, n, value in entries:
+            blob[position:position + 12] = struct.pack("<HHII", tag, typ, n, value)
+            position += 12
+        blob[position:position + 4] = struct.pack("<I", next_ifd)
+        strip_off += strip_bytes
+    return bytes(blob)
+
+(out / "page.tiff").write_bytes(tiff([(255, 0, 0)], 30, 20))
+(out / "pages.tif").write_bytes(tiff([(255, 0, 0), (0, 255, 0)], 30, 20))
+`, [dir]);
+
+function samplesOf(file, points) {
+  const text = python(`
+import json, sys, pymupdf
+pix = pymupdf.Pixmap(sys.argv[1])
+points = json.loads(sys.argv[2])
+def sample(x, y):
+    index = (y * pix.width + x) * pix.n
+    return list(pix.samples[index:index + pix.n])
+print(json.dumps({"w": pix.width, "h": pix.height, "samples": [sample(x, y) for x, y in points]}))
+`, [file, JSON.stringify(points)]);
+  return JSON.parse(text);
+}
+
+function sameSample(left, right) {
+  const length = Math.min(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+const pngSession = openSession(readFileSync(join(dir, "card.png")), "id-card.png");
+check(pngSession.outputFormat === "png" && pngSession.name === "id-card.png", "png opens as png");
+check(pngSession.wordsForDisplay(0).words.length === 0, "a picture has no words");
+check(pngSession.snapshot().saveName === "id-card-redacted.png", "png save name");
+pngSession.addArea(0, 20, 15, 50, 45, null, "#0000ff");
+const pngSaved = pngSession.exportCopy();
+check(pngSaved.type === "image/png", "png save type");
+writeFileSync(join(dir, "card-out.png"), pngSaved.bytes);
+const pngOut = samplesOf(join(dir, "card-out.png"), [[30, 25], [2, 2], [70, 50], [19, 15], [50, 44]]);
+const pngBefore = samplesOf(join(dir, "card.png"), [[2, 2], [70, 50], [19, 15], [50, 44]]);
+check(pngOut.w === 80 && pngOut.h === 60, "png size stays 80 by 60");
+check(sameSample(pngOut.samples[0], [0, 0, 255]), "png box is blue");
+check(sameSample(pngOut.samples[1], pngBefore.samples[0]), "png corner stays");
+check(sameSample(pngOut.samples[2], pngBefore.samples[1]), "png far pixel stays");
+check(sameSample(pngOut.samples[3], pngBefore.samples[2]) && sameSample(pngOut.samples[4], pngBefore.samples[3]), "png edge pixels stay");
+pngSession.close();
+
+const alphaSession = openSession(readFileSync(join(dir, "overlay.png")), "overlay.png");
+alphaSession.addArea(0, 0, 0, 8, 8, null, "#00ff00");
+const alphaSaved = alphaSession.exportCopy();
+writeFileSync(join(dir, "overlay-out.png"), alphaSaved.bytes);
+const alphaOut = samplesOf(join(dir, "overlay-out.png"), [[2, 2], [20, 15]]);
+const alphaBefore = samplesOf(join(dir, "overlay.png"), [[20, 15]]);
+check(sameSample(alphaOut.samples[0], [0, 255, 0, 255]), "alpha png box is opaque green");
+check(sameSample(alphaOut.samples[1], alphaBefore.samples[0]), "alpha png keeps untouched pixels");
+alphaSession.close();
+
+const jpegSession = openSession(readFileSync(join(dir, "badge.jpg")), "badge.JPEG");
+check(jpegSession.kind === "jpeg" && jpegSession.name === "badge.jpeg", "jpeg name");
+check(jpegSession.outputFormat === "jpeg" && jpegSession.snapshot().saveName === "badge-redacted.jpeg", "jpeg save name");
+jpegSession.addArea(0, 18, 16, 52, 46, null, "#0000ff");
+const jpegSaved = jpegSession.exportCopy();
+check(jpegSaved.type === "image/jpeg" && jpegSaved.bytes[0] === 0xff && jpegSaved.bytes[1] === 0xd8, "jpeg save type");
+writeFileSync(join(dir, "badge-out.jpg"), jpegSaved.bytes);
+const jpegOut = samplesOf(join(dir, "badge-out.jpg"), [[32, 28], [4, 4]]);
+check(jpegOut.samples[0][2] > 200 && jpegOut.samples[0][0] < 40 && jpegOut.samples[0][1] < 40, "jpeg box is blue");
+check(jpegOut.samples[1][0] > 200 && jpegOut.samples[1][1] < 40 && jpegOut.samples[1][2] < 40, "jpeg outside stays red");
+jpegSession.close();
+
+const turned = openSession(readFileSync(join(dir, "turn.jpg")), "turn.jpg");
+const turnedSize = turned.wordsForDisplay(0);
+check(Math.round(turnedSize.width) === 40 && Math.round(turnedSize.height) === 60, "oriented jpeg page size");
+turned.addArea(0, 0, 0, 12, 12, null, "#0000ff");
+const turnedSaved = turned.exportCopy();
+check(turnedSaved.type === "image/jpeg", "oriented jpeg stays jpeg");
+writeFileSync(join(dir, "turn-out.jpg"), turnedSaved.bytes);
+const turnedOut = samplesOf(join(dir, "turn-out.jpg"), [[2, 2]]);
+check(turnedOut.w === 40 && turnedOut.h === 60, "oriented jpeg saves the picture you see");
+check(turnedOut.samples[0][2] > 200 && turnedOut.samples[0][0] < 40, "oriented jpeg box is blue");
+const greenLeft = python(`
+import sys, pymupdf
+pix = pymupdf.Pixmap(sys.argv[1])
+found = False
+for y in range(pix.height):
+    for x in range(pix.width):
+        index = (y * pix.width + x) * pix.n
+        red, green, blue = pix.samples[index:index + 3]
+        if green > 180 and red < 80:
+            found = True
+print("yes" if found else "no")
+`, [join(dir, "turn-out.jpg")]).trim();
+check(greenLeft === "yes", "oriented jpeg keeps the green corner");
+turned.close();
+
+const gifSession = openSession(readFileSync(join(dir, "still.gif")), "mark.gif");
+check(gifSession.outputFormat === "png" && gifSession.snapshot().saveName === "mark-redacted.png", "gif saves as png");
+gifSession.addArea(0, 0, 0, 4, 4, null, "#0000ff");
+const gifSaved = gifSession.exportCopy();
+check(gifSaved.type === "image/png" && gifSaved.bytes[0] === 0x89, "gif bytes are png");
+gifSession.close();
+
+let animated = false;
+try {
+  openSession(readFileSync(join(dir, "move.gif")), "move.gif");
+} catch (error) {
+  animated = error instanceof DocError && error.message.includes("Animated GIFs");
+}
+check(animated, "animated gif is refused");
+
+let webp = false;
+try {
+  openSession(readFileSync(join(dir, "shot.webp")), "shot.webp");
+} catch (error) {
+  webp = error instanceof DocError && error.message.includes("WebP");
+}
+check(webp, "webp is refused");
+
+const bmpSession = openSession(readFileSync(join(dir, "scan.bmp")), "scan.bmp");
+check(bmpSession.outputFormat === "png", "bmp saves as png");
+bmpSession.addArea(0, 2, 2, 10, 10, null, "#00ff00");
+writeFileSync(join(dir, "scan-out.png"), bmpSession.exportCopy().bytes);
+const bmpOut = samplesOf(join(dir, "scan-out.png"), [[4, 4], [16, 12]]);
+check(sameSample(bmpOut.samples[0], [0, 255, 0]) && sameSample(bmpOut.samples[1], [255, 0, 0]), "bmp redaction");
+bmpSession.close();
+
+const oneTiff = openSession(readFileSync(join(dir, "page.tiff")), "page.tiff");
+check(oneTiff.outputFormat === "png" && oneTiff.snapshot().saveName === "page-redacted.png", "one-page tiff saves as png");
+oneTiff.addArea(0, 4, 4, 16, 14, null, "#0000ff");
+writeFileSync(join(dir, "page-out.png"), oneTiff.exportCopy().bytes);
+const tiffOut = samplesOf(join(dir, "page-out.png"), [[8, 8]]);
+check(sameSample(tiffOut.samples[0], [0, 0, 255]), "tiff box is blue");
+oneTiff.close();
+
+const manyTiff = openSession(readFileSync(join(dir, "pages.tif")), "pages.tif");
+check(manyTiff.pageCount === 2 && manyTiff.outputFormat === "pdf", "multipage tiff becomes a pdf");
+check(manyTiff.snapshot().saveName === "pages-redacted.pdf", "multipage tiff save name");
+manyTiff.addArea(0, 4, 4, 18, 16, null, "#0000ff");
+manyTiff.addArea(1, 4, 4, 18, 16, null, "#0000ff");
+writeFileSync(join(dir, "pages-out.pdf"), manyTiff.exportPdf());
+const tiffPages = python(`
+import sys, pymupdf
+doc = pymupdf.open(sys.argv[1])
+def sample(page, x, y):
+    shot = page.get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False)
+    index = (y * shot.width + x) * shot.n
+    return list(shot.samples[index:index + 3])
+print(len(doc))
+for page in doc:
+    print(*sample(page, 8, 8), *sample(page, 26, 16))
+`, [join(dir, "pages-out.pdf")]).trim().split("\n");
+check(tiffPages[0] === "2", "multipage tiff keeps both pages");
+check(tiffPages[1] === "0 0 255 255 0 0", "first tiff page redacts the red");
+check(tiffPages[2] === "0 0 255 0 255 0", "second tiff page redacts the green");
+manyTiff.close();
 
 const backend = createBackend();
 const request = createLocalRequest(backend);
@@ -256,6 +497,8 @@ backend.close();
 
 const page = readFileSync(join(root, "docs/index.html"), "utf8");
 check(page.includes(">In Browser<"), "landing page has the browser button");
+check(page.includes("PDF or a picture"), "landing page includes pictures");
+check(page.includes("PNG, JPEG, GIF, BMP, and TIFF"), "landing page names the image types");
 check(page.includes("file stays locally in browser"), "landing page has the local-file note");
 check(!page.includes("dl-linux"), "linux download button is gone");
 check(page.includes('href="app/index.html"'), "browser button opens the app");
@@ -269,6 +512,8 @@ const appPage = readFileSync(join(root, "docs/app/index.html"), "utf8");
 const versionFile = readFileSync(join(root, "redactor/__init__.py"), "utf8");
 const version = versionFile.match(/__version__ = "([^"]+)"/)[1];
 check(appPage.includes(`Version ${version}`), "browser app shows the current version");
+check(appPage.includes("Open a PDF or image"), "browser app opens a PDF or an image");
+check(appPage.includes("image/png") && appPage.includes(".tiff"), "browser file picker accepts images");
 check(appPage.includes('rel="icon" href="../images/icon.png"'), "browser app favicon is the app icon");
 check(appPage.includes('href="manifest.webmanifest"'), "browser app has a home-screen manifest");
 check(appPage.includes('rel="apple-touch-icon" href="../images/home-icon.png"'), "browser app home-screen icon is the shaded app icon");

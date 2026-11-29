@@ -2,7 +2,7 @@ import { createBackend, createLocalRequest } from "./engine.js";
 
 const emptyCopy = document.querySelector(".empty-copy");
 const stageError = document.getElementById("stage-error");
-const readyCopy = "Open a file, then click a word or drag a box over anything that should be gone. Saving writes a new PDF with that information removed.";
+const readyCopy = "Open a file, then click a word or drag a box over anything that should be gone. Saving writes a new file with that information removed.";
 
 try {
   const backend = createBackend();
@@ -44,7 +44,7 @@ try {
     save() {
       const saved = backend.save();
       return {
-        blob: new Blob([saved.bytes], { type: "application/pdf" }),
+        blob: new Blob([saved.bytes], { type: saved.type || "application/pdf" }),
         name: saved.name,
       };
     },

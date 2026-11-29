@@ -1,8 +1,27 @@
-// In-browser PDF engine. MuPDF (AGPL-3.0) renders pages and removes
-// redacted content. The PDF bytes stay in this tab.
+// In-browser document engine. MuPDF (AGPL-3.0) renders pages and removes
+// redacted content. The file stays in this tab.
 import * as mupdf from "./vendor/mupdf.js";
 
 const MAX_PDF_BYTES = 100 * 1024 * 1024;
+const MAX_IMAGE_PIXELS = 80_000_000;
+const KNOWN_SUFFIXES = [".jpeg", ".tiff", ".png", ".jpg", ".gif", ".bmp", ".tif", ".pdf"];
+const SOURCE_KIND = {
+  ".pdf": "pdf",
+  ".png": "png",
+  ".jpg": "jpeg",
+  ".jpeg": "jpeg",
+  ".gif": "gif",
+  ".bmp": "bmp",
+  ".tif": "tiff",
+  ".tiff": "tiff",
+};
+const IMAGE_MAGIC = {
+  png: "image/png",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  tiff: "image/tiff",
+};
 
 export class DocError extends Error {
   constructor(message) {
@@ -11,8 +30,28 @@ export class DocError extends Error {
   }
 }
 
-export function safeFilename(name) {
-  const base = String(name || "document.pdf").replaceAll("\\", "/").split("/").pop().trim();
+function suffixOf(name) {
+  const lower = name.toLowerCase();
+  for (const ext of KNOWN_SUFFIXES) {
+    if (lower.endsWith(ext)) return ext;
+  }
+  return "";
+}
+
+function displayExtension(kind, suffix) {
+  if (kind === "jpeg") return suffix === ".jpeg" ? ".jpeg" : ".jpg";
+  if (kind === "tiff") return suffix === ".tiff" ? ".tiff" : ".tif";
+  return { pdf: ".pdf", png: ".png", gif: ".gif", bmp: ".bmp" }[kind] || ".pdf";
+}
+
+function outputExtension(outputFormat, suffix) {
+  if (outputFormat === "jpeg") return suffix === ".jpeg" ? ".jpeg" : ".jpg";
+  if (outputFormat === "png") return ".png";
+  return ".pdf";
+}
+
+export function safeFilename(name, kind) {
+  const base = String(name || "").replaceAll("\\", "/").split("/").pop().trim();
   let cleaned = "";
   for (const character of base) {
     const code = character.codePointAt(0);
@@ -20,16 +59,24 @@ export function safeFilename(name) {
     cleaned += character;
   }
   cleaned = cleaned.trim().replace(/^\.+|\.+$/g, "");
-  if (!cleaned) cleaned = "document.pdf";
-  if (!cleaned.toLowerCase().endsWith(".pdf")) cleaned += ".pdf";
-  return cleaned.slice(0, 180);
+  const suffix = suffixOf(cleaned);
+  const resolved = kind || SOURCE_KIND[suffix] || "pdf";
+  let stem = suffix ? cleaned.slice(0, -suffix.length).trim().replace(/^\.+|\.+$/g, "") : cleaned;
+  const ext = displayExtension(resolved, suffix);
+  if (!stem) stem = ext === ".pdf" ? "document" : "image";
+  return stem.slice(0, Math.max(0, 180 - ext.length)) + ext;
 }
 
-export function redactedFilename(name) {
-  const safe = safeFilename(name);
-  const stem = safe.slice(0, -4);
-  if (stem.toLowerCase().endsWith("-redacted")) return safe;
-  return `${stem}-redacted.pdf`;
+export function redactedFilename(name, outputFormat) {
+  const suffix = suffixOf(String(name || ""));
+  const sourceKind = SOURCE_KIND[suffix] || "pdf";
+  const safe = safeFilename(name, sourceKind);
+  const ext = suffixOf(safe);
+  const stem = safe.slice(0, -ext.length);
+  const format = outputFormat || (sourceKind === "gif" || sourceKind === "bmp" || sourceKind === "tiff" ? "png" : sourceKind);
+  const outExt = outputExtension(format, ext);
+  if (stem.toLowerCase().endsWith("-redacted")) return stem + outExt;
+  return `${stem}-redacted${outExt}`;
 }
 
 export function normalizeColor(color) {
@@ -67,12 +114,269 @@ function copyBytes(data) {
   return copy;
 }
 
+function startsWithBytes(data, ...patterns) {
+  return patterns.some((pattern) => {
+    if (data.length < pattern.length) return false;
+    for (let index = 0; index < pattern.length; index += 1) {
+      if (data[index] !== pattern[index]) return false;
+    }
+    return true;
+  });
+}
+
+export function sniffKind(data) {
+  if (startsWithBytes(data, [0x25, 0x50, 0x44, 0x46])) return "pdf";
+  if (startsWithBytes(data, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "png";
+  if (startsWithBytes(data, [0xff, 0xd8, 0xff])) return "jpeg";
+  if (startsWithBytes(data, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61], [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) return "gif";
+  if (startsWithBytes(data, [0x42, 0x4d])) return "bmp";
+  if (startsWithBytes(data, [0x49, 0x49, 0x2a, 0x00], [0x4d, 0x4d, 0x00, 0x2a])) return "tiff";
+  return null;
+}
+
+function isWebp(data) {
+  return data.length >= 12 && startsWithBytes(data, [0x52, 0x49, 0x46, 0x46])
+    && data[8] === 0x57 && data[9] === 0x45 && data[10] === 0x42 && data[11] === 0x50;
+}
+
+function skipGifSubblocks(data, index) {
+  const limit = data.length;
+  while (index < limit) {
+    const size = data[index];
+    index += 1 + size;
+    if (size === 0) return index;
+  }
+  return index;
+}
+
+function gifIsAnimated(data) {
+  if (data.length < 13 || !startsWithBytes(data, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61], [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) {
+    return false;
+  }
+  let index = 13;
+  if (data[10] & 0x80) index += 3 * (1 << ((data[10] & 0x07) + 1));
+  let frames = 0;
+  const limit = data.length;
+  while (index < limit) {
+    const marker = data[index];
+    if (marker === 0x3b) return false;
+    if (marker === 0x21) {
+      if (index + 2 > limit) return false;
+      index += 2;
+      index = skipGifSubblocks(data, index);
+      continue;
+    }
+    if (marker !== 0x2c) return false;
+    frames += 1;
+    if (frames > 1) return true;
+    if (index + 10 > limit) return false;
+    const packed = data[index + 9];
+    index += 10;
+    if (packed & 0x80) index += 3 * (1 << ((packed & 0x07) + 1));
+    if (index >= limit) return false;
+    index += 1;
+    index = skipGifSubblocks(data, index);
+  }
+  return false;
+}
+
+function isUpright(matrix) {
+  if (!matrix || matrix.length < 6) return false;
+  const [a, b, c, d, e, f] = matrix;
+  return Math.abs(b) < 0.01 && Math.abs(c) < 0.01 && a > 0 && d > 0 && Math.abs(e) < 0.01 && Math.abs(f) < 0.01;
+}
+
+function usesAlpha(pix) {
+  if (!pix.getAlpha()) return false;
+  const samples = pix.getPixels();
+  const step = pix.getNumberOfComponents();
+  for (let index = step - 1; index < samples.length; index += step) {
+    if (samples[index] !== 255) return true;
+  }
+  return false;
+}
+
+function dropAlpha(pix) {
+  const width = pix.getWidth();
+  const height = pix.getHeight();
+  const components = pix.getNumberOfComponents();
+  const colorComponents = components - 1;
+  const colorspace = colorComponents === 1 ? mupdf.ColorSpace.DeviceGray : mupdf.ColorSpace.DeviceRGB;
+  const stripped = new mupdf.Pixmap(colorspace, [0, 0, width, height], false);
+  const source = pix.getPixels();
+  const target = stripped.getPixels();
+  const sourceStride = pix.getStride();
+  const targetStride = stripped.getStride();
+  const targetComponents = stripped.getNumberOfComponents();
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const from = y * sourceStride + x * components;
+      const to = y * targetStride + x * targetComponents;
+      for (let channel = 0; channel < targetComponents; channel += 1) target[to + channel] = source[from + channel];
+    }
+  }
+  return stripped;
+}
+
+function normalizePixmap(pix) {
+  let current = pix;
+  if (current.getNumberOfComponents() === 4 && !current.getAlpha()) {
+    const converted = current.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, false);
+    current.destroy();
+    current = converted;
+  }
+  if (usesAlpha(current) === false && current.getAlpha()) {
+    const stripped = dropAlpha(current);
+    current.destroy();
+    current = stripped;
+  }
+  if (current.getWidth() < 1 || current.getHeight() < 1) {
+    current.destroy();
+    throw new DocError("This image has no pages.");
+  }
+  if (current.getWidth() * current.getHeight() > MAX_IMAGE_PIXELS) {
+    current.destroy();
+    throw new DocError("This image is too large to open.");
+  }
+  return current;
+}
+
+function pixmapForPage(page, kind) {
+  const bounds = page.getBounds();
+  const pageWidth = bounds[2] - bounds[0];
+  const pageHeight = bounds[3] - bounds[1];
+  if (pageWidth <= 0 || pageHeight <= 0) throw new DocError("This image has no pages.");
+  let image = null;
+  let matrix = null;
+  const structured = page.toStructuredText("preserve-images");
+  try {
+    structured.walk({
+      onImageBlock(_bbox, transform, blockImage) {
+        if (image) return;
+        image = blockImage;
+        matrix = transform;
+      },
+    });
+  } finally {
+    structured.destroy();
+  }
+  if (image && isUpright(matrix)) {
+    const pix = image.toPixmap();
+    if (pix.getWidth() >= 1 && pix.getHeight() >= 1) return pix;
+    pix.destroy();
+  }
+  let width = Math.max(1, Math.round(pageWidth));
+  let height = Math.max(1, Math.round(pageHeight));
+  let alpha = false;
+  if (image) {
+    if (isUpright(matrix)) {
+      width = image.getWidth();
+      height = image.getHeight();
+    } else {
+      const xres = image.getXResolution() || 72;
+      const yres = image.getYResolution() || xres;
+      width = Math.max(1, Math.round(pageWidth * xres / 72));
+      height = Math.max(1, Math.round(pageHeight * yres / 72));
+    }
+    alpha = kind !== "jpeg";
+  }
+  return page.toPixmap(
+    mupdf.Matrix.scale(width / pageWidth, height / pageHeight),
+    mupdf.ColorSpace.DeviceRGB,
+    alpha,
+  );
+}
+
+function pdfFromPixmaps(pixmaps) {
+  const pdf = new mupdf.PDFDocument();
+  try {
+    for (const pix of pixmaps) {
+      const width = pix.getWidth();
+      const height = pix.getHeight();
+      const image = new mupdf.Image(pix);
+      const ref = pdf.addImage(image);
+      image.destroy();
+      const page = pdf.addPage(
+        [0, 0, width, height],
+        0,
+        { XObject: { Im0: ref } },
+        `q ${width} 0 0 ${height} 0 0 cm /Im0 Do Q\n`,
+      );
+      pdf.insertPage(-1, page);
+    }
+  } catch (error) {
+    pdf.destroy();
+    throw error;
+  }
+  if (pdf.countPages() < 1) {
+    pdf.destroy();
+    throw new DocError("This image has no pages.");
+  }
+  return pdf;
+}
+
+function duplicatePixmap(pix) {
+  const alpha = Boolean(pix.getAlpha());
+  const colorspace = pix.getColorSpace() || mupdf.ColorSpace.DeviceRGB;
+  const width = pix.getWidth();
+  const height = pix.getHeight();
+  const copy = new mupdf.Pixmap(colorspace, [0, 0, width, height], alpha);
+  const source = pix.getPixels();
+  const target = copy.getPixels();
+  const components = pix.getNumberOfComponents();
+  const sourceStride = pix.getStride();
+  const targetStride = copy.getStride();
+  if (components === copy.getNumberOfComponents() && sourceStride === targetStride) {
+    target.set(source);
+    return copy;
+  }
+  for (let y = 0; y < height; y += 1) {
+    target.set(source.subarray(y * sourceStride, y * sourceStride + width * components), y * targetStride);
+  }
+  return copy;
+}
+
+function pixelBytes(components, alpha, rgb) {
+  const [red, green, blue] = rgb;
+  const tone = Math.round(0.2126 * red + 0.7152 * green + 0.0722 * blue);
+  if (components === 1) return [tone];
+  if (components === 2) return [tone, 255];
+  if (alpha) return [red, green, blue, 255];
+  return [red, green, blue];
+}
+
+function paintRect(pix, rect, color) {
+  const width = pix.getWidth();
+  const height = pix.getHeight();
+  const x0 = Math.max(rect.x0, 0);
+  const y0 = Math.max(rect.y0, 0);
+  const x1 = Math.min(rect.x1, width);
+  const y1 = Math.min(rect.y1, height);
+  if (x1 - x0 < 0.4 || y1 - y0 < 0.4) return;
+  const left = Math.max(0, Math.min(width, Math.floor(x0)));
+  const top = Math.max(0, Math.min(height, Math.floor(y0)));
+  const right = Math.max(0, Math.min(width, Math.ceil(x1)));
+  const bottom = Math.max(0, Math.min(height, Math.ceil(y1)));
+  if (right <= left || bottom <= top) return;
+  const components = pix.getNumberOfComponents();
+  const stride = pix.getStride();
+  const pixel = pixelBytes(components, Boolean(pix.getAlpha()), colorToRgb(color).map((channel) => Math.round(channel * 255)));
+  const samples = pix.getPixels();
+  for (let y = top; y < bottom; y += 1) {
+    let index = y * stride + left * components;
+    for (let x = left; x < right; x += 1) {
+      for (let channel = 0; channel < components; channel += 1) samples[index + channel] = pixel[channel];
+      index += components;
+    }
+  }
+}
+
 function openPdf(bytes) {
   let doc;
   try {
     doc = mupdf.Document.openDocument(bytes, "application/pdf");
   } catch {
-    throw new DocError("This file couldn't be opened. Choose a PDF.");
+    throw new DocError("This file couldn't be opened. Choose a PDF or an image.");
   }
   if (doc.needsPassword() && !doc.authenticatePassword("")) {
     doc.destroy();
@@ -80,7 +384,7 @@ function openPdf(bytes) {
   }
   if (!doc.isPDF()) {
     doc.destroy();
-    throw new DocError("This file couldn't be opened. Choose a PDF.");
+    throw new DocError("This file couldn't be opened. Choose a PDF or an image.");
   }
   const pdf = doc.asPDF();
   if (!pdf || pdf.countPages() < 1) {
@@ -256,20 +560,79 @@ function scrubOutline(doc, needles) {
 export class BrowserSession {
   constructor(bytes, name) {
     if (!bytes || bytes.byteLength === 0) throw new DocError("This file is empty.");
-    if (bytes.byteLength > MAX_PDF_BYTES) throw new DocError("This PDF is larger than 100 MB.");
+    if (bytes.byteLength > MAX_PDF_BYTES) throw new DocError("This file is larger than 100 MB.");
     this.data = copyBytes(bytes);
-    this.name = safeFilename(name);
-    this.doc = openPdf(this.data);
+    if (isWebp(this.data)) {
+      throw new DocError("WebP images aren't supported. Save the picture as a PNG or JPEG first.");
+    }
+    const kind = sniffKind(this.data);
     this.docId = crypto.randomUUID().replaceAll("-", "");
     this.redactions = [];
     this.pages = new Map();
     this.wordCache = new Map();
+    this.pixmap = null;
+    if (kind === "png" || kind === "jpeg" || kind === "gif" || kind === "bmp" || kind === "tiff") {
+      this.kind = kind;
+      this.openImage(name);
+      return;
+    }
+    this.kind = "pdf";
+    this.outputFormat = "pdf";
+    this.doc = openPdf(this.data);
+    this.name = safeFilename(name, "pdf");
+  }
+
+  openImage(name) {
+    if (this.kind === "gif" && gifIsAnimated(this.data)) {
+      throw new DocError("Animated GIFs aren't supported. Open a still image.");
+    }
+    let source;
+    try {
+      source = mupdf.Document.openDocument(this.data, IMAGE_MAGIC[this.kind]);
+    } catch {
+      throw new DocError("This file couldn't be opened. Choose a PDF or an image.");
+    }
+    const pixmaps = [];
+    try {
+      if (source.countPages() < 1) throw new DocError("This image has no pages.");
+      for (let index = 0; index < source.countPages(); index += 1) {
+        const page = source.loadPage(index);
+        try {
+          pixmaps.push(normalizePixmap(pixmapForPage(page, this.kind)));
+        } finally {
+          page.destroy();
+        }
+      }
+    } catch (error) {
+      for (const pix of pixmaps) pix.destroy();
+      throw error instanceof DocError ? error : new DocError("This file couldn't be opened. Choose a PDF or an image.");
+    } finally {
+      source.destroy();
+    }
+    try {
+      this.doc = pdfFromPixmaps(pixmaps);
+    } catch (error) {
+      for (const pix of pixmaps) pix.destroy();
+      throw error instanceof DocError ? error : new DocError("This file couldn't be opened. Choose a PDF or an image.");
+    }
+    if (pixmaps.length === 1) {
+      this.pixmap = pixmaps[0];
+      this.outputFormat = this.kind === "jpeg" ? "jpeg" : "png";
+    } else {
+      for (const pix of pixmaps) pix.destroy();
+      this.outputFormat = "pdf";
+    }
+    this.name = safeFilename(name, this.kind);
   }
 
   close() {
     for (const page of this.pages.values()) page.destroy();
     this.pages.clear();
-    this.doc.destroy();
+    if (this.pixmap) {
+      this.pixmap.destroy();
+      this.pixmap = null;
+    }
+    if (this.doc) this.doc.destroy();
   }
 
   get pageCount() {
@@ -288,7 +651,7 @@ export class BrowserSession {
 
   assertPage(index) {
     if (!Number.isInteger(index) || index < 0 || index >= this.doc.countPages()) {
-      throw new DocError("That page is not in this PDF.");
+      throw new DocError("That page is not in this file.");
     }
   }
 
@@ -491,13 +854,59 @@ export class BrowserSession {
       docId: this.docId,
       name: this.name,
       pageCount: this.pageCount,
+      format: this.outputFormat,
+      saveName: redactedFilename(this.name, this.outputFormat),
       ...this.activity(),
     };
   }
 
+  reopen() {
+    if (this.kind === "pdf") return openPdf(this.data);
+    return openPdf(copyBytes(this.doc.saveToBuffer().asUint8Array()));
+  }
+
+  exportCopy() {
+    if (this.outputFormat === "png") return { bytes: this.exportImage(), type: "image/png" };
+    if (this.outputFormat === "jpeg") return { bytes: this.exportImage(), type: "image/jpeg" };
+    return { bytes: this.exportPdf(), type: "application/pdf" };
+  }
+
+  exportImage() {
+    if (!this.pixmap) throw new DocError("The copy couldn't be saved.");
+    if (this.redactions.length === 0) throw new DocError("Redact something before saving a copy.");
+    const pix = duplicatePixmap(this.pixmap);
+    let encoded = pix;
+    try {
+      for (const item of this.redactions) {
+        if (item.page !== 0) continue;
+        paintRect(pix, item, item.color);
+      }
+      if (this.outputFormat === "jpeg") {
+        if (encoded.getAlpha()) {
+          const stripped = dropAlpha(encoded);
+          if (encoded !== pix) encoded.destroy();
+          encoded = stripped;
+        }
+        if (encoded.getNumberOfComponents() !== 1 && encoded.getNumberOfComponents() !== 3) {
+          const rgb = encoded.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, false);
+          if (encoded !== pix) encoded.destroy();
+          encoded = rgb;
+        }
+        return copyBytes(encoded.asJPEG(95, false));
+      }
+      return copyBytes(encoded.asPNG());
+    } catch (error) {
+      if (error instanceof DocError) throw error;
+      throw new DocError("The copy couldn't be saved.");
+    } finally {
+      if (encoded !== pix) encoded.destroy();
+      pix.destroy();
+    }
+  }
+
   exportPdf() {
     if (this.redactions.length === 0) throw new DocError("Redact something before saving a copy.");
-    const copy = openPdf(this.data);
+    const copy = this.reopen();
     try {
       const grouped = new Map();
       for (const item of this.redactions) {
@@ -556,7 +965,7 @@ export function openSession(bytes, name) {
 export function createBackend() {
   let session = null;
   const requireSession = () => {
-    if (!session) throw new DocError("Open a PDF first.");
+    if (!session) throw new DocError("Open a file first.");
     return session;
   };
   return {
@@ -598,7 +1007,12 @@ export function createBackend() {
     },
     save() {
       const current = requireSession();
-      return { bytes: current.exportPdf(), name: redactedFilename(current.name) };
+      const saved = current.exportCopy();
+      return {
+        bytes: saved.bytes,
+        name: redactedFilename(current.name, current.outputFormat),
+        type: saved.type,
+      };
     },
     close() {
       if (session) session.close();
@@ -609,7 +1023,7 @@ export function createBackend() {
 
 function payloadPage(payload) {
   const page = payload && payload.page;
-  if (typeof page !== "number" || !Number.isInteger(page)) throw new DocError("That page is not in this PDF.");
+  if (typeof page !== "number" || !Number.isInteger(page)) throw new DocError("That page is not in this file.");
   return page;
 }
 
@@ -643,7 +1057,7 @@ export function createLocalRequest(backend) {
     }
     if (method === "GET" && parts.length === 4 && parts[0] === "api" && parts[1] === "pages" && parts[3] === "words") {
       const page = Number(parts[2]);
-      if (!Number.isInteger(page)) throw new DocError("That page is not in this PDF.");
+      if (!Number.isInteger(page)) throw new DocError("That page is not in this file.");
       return backend.words(page);
     }
     if (method === "POST" && path === "/api/redactions") return backend.addArea(jsonBody(options));

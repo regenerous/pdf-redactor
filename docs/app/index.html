@@ -41,9 +41,9 @@
       <p class="stage-error" id="stage-error" role="alert" hidden></p>
       <div class="canvas" id="canvas">
         <div class="empty" id="empty">
-          <p class="empty-title">Redact a PDF</p>
+          <p class="empty-title">Redact a PDF or an image</p>
           <p class="empty-copy">Loading the redactor…</p>
-          <button type="button" class="primary" id="empty-open">Open a PDF</button>
+          <button type="button" class="primary" id="empty-open">Open a PDF or image</button>
           <p class="drop-hint">Or drop a file here.</p>
         </div>
         <div class="paper-frame" id="paper-frame" hidden>
@@ -101,8 +101,8 @@
       </div>
     </aside>
   </div>
-  <input type="file" id="file-input" accept="application/pdf,.pdf" hidden />
-  <div class="drop-veil" id="drop-veil" hidden>Drop the PDF to open it</div>
+  <input type="file" id="file-input" accept="application/pdf,.pdf,image/png,image/jpeg,image/gif,image/bmp,image/tiff,.png,.jpg,.jpeg,.gif,.bmp,.tif,.tiff" hidden />
+  <div class="drop-veil" id="drop-veil" hidden>Drop a PDF or image to open it</div>
   <p id="live" class="visually-hidden" aria-live="polite"></p>
   <noscript><p class="noscript">PDF Redactor needs JavaScript turned on.</p></noscript>
   <script type="module" src="boot.js"></script>
