@@ -266,6 +266,9 @@ check(manifest.includes('"src": "images/home-icon.png"'), "home-screen manifest 
 check(!manifest.includes("icon-180.png") && !manifest.includes('"src": "images/icon.png"'), "flat icon is not the home-screen icon");
 check(manifest.includes('"start_url": "./"'), "landing page opens itself from the home screen");
 const appPage = readFileSync(join(root, "docs/app/index.html"), "utf8");
+const versionFile = readFileSync(join(root, "redactor/__init__.py"), "utf8");
+const version = versionFile.match(/__version__ = "([^"]+)"/)[1];
+check(appPage.includes(`Version ${version}`), "browser app shows the current version");
 check(appPage.includes('rel="icon" href="../images/icon.png"'), "browser app favicon is the app icon");
 check(appPage.includes('href="manifest.webmanifest"'), "browser app has a home-screen manifest");
 check(appPage.includes('rel="apple-touch-icon" href="../images/home-icon.png"'), "browser app home-screen icon is the shaded app icon");
